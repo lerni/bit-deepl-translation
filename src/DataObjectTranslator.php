@@ -2,7 +2,11 @@
 
 namespace BenkIT\DeepLTranslation;
 
+use Exception;
+use DeepL\TextResult;
+use DeepL\Translator;
 use SilverStripe\ORM\DB;
+use DeepL\DeepLException;
 use SilverStripe\ORM\DataList;
 use DeepL\TranslateTextOptions;
 use SilverStripe\ORM\DataObject;
@@ -12,6 +16,8 @@ use SilverStripe\Core\Config\Config;
 use SilverStripe\ORM\FieldType\DBField;
 use TractorCow\Fluent\State\FluentState;
 use SilverStripe\Core\Injector\Injectable;
+use SilverStripe\ORM\FieldType\DBHTMLText;
+use SilverStripe\ORM\FieldType\DBHTMLVarchar;
 use SilverStripe\Security\PermissionProvider;
 
 class DataObjectTranslator implements PermissionProvider
@@ -22,7 +28,7 @@ class DataObjectTranslator implements PermissionProvider
     protected $translation_texts;
     protected $translation_results;
 
-    public function __construct(DataObject $object = null)
+    public function __construct(?DataObject $object = null)
     {
         $this->object = $object;
     }
@@ -30,7 +36,7 @@ class DataObjectTranslator implements PermissionProvider
     public function translateObject($locale_from, $locale_to, $recursive = false)
     {
         if (!$this->object instanceof DataObject) {
-            throw new \Exception('No DataObject set for ' . __CLASS__);
+            throw new Exception('No DataObject set for ' . __CLASS__);
         }
 
         // ToDo can this be a problem?
@@ -41,7 +47,7 @@ class DataObjectTranslator implements PermissionProvider
             $this->collectTexts($this->object, $recursive);
 
             if (empty($this->translation_texts)) {
-                throw new \Exception('No translation fields configured for ' . get_class($this->object));
+                throw new Exception('No translation fields configured for ' . get_class($this->object));
             }
 
             $this->deeplTranslate($locale_from, $locale_to);
@@ -61,7 +67,7 @@ class DataObjectTranslator implements PermissionProvider
     protected function collectTexts(DataObject $object, $recursive = false, $lang = null)
     {
         if (!$this->object instanceof DataObject) {
-            throw new \Exception('No DataObject set for ' . __CLASS__);
+            throw new Exception('No DataObject set for ' . __CLASS__);
         }
 
         if (!$lang) {
@@ -94,8 +100,8 @@ class DataObjectTranslator implements PermissionProvider
                     $md5 = md5("$record->ClassName--$record->ID--$part");
                     $rawValue = $fieldOrObject->getValue();
                     // HTML fields already have entities encoded; plain text fields need escaping for valid XML
-                    $isHtmlField = $fieldOrObject instanceof \SilverStripe\ORM\FieldType\DBHTMLText
-                        || $fieldOrObject instanceof \SilverStripe\ORM\FieldType\DBHTMLVarchar;
+                    $isHtmlField = $fieldOrObject instanceof DBHTMLText
+                        || $fieldOrObject instanceof DBHTMLVarchar;
                     // HTML fields are sent directly with html tag handling (supports <br>, &nbsp;, etc.)
                     // Plain text fields are wrapped in <t> tags for xml tag handling
                     $value = $isHtmlField
@@ -117,7 +123,7 @@ class DataObjectTranslator implements PermissionProvider
                             foreach ($list as $component) {
                                 $this->collectTexts($component, true);
                             }
-                        } catch (\Exception $e) {
+                        } catch (Exception $e) {
                         }
                     }
                 }
@@ -129,15 +135,15 @@ class DataObjectTranslator implements PermissionProvider
      * Translate all collected texts via DeepL.
      * HTML fields use html tag handling; plain text fields use xml tag handling with <t> wrappers.
      *
-     * @throws \DeepL\DeepLException
+     * @throws DeepLException
      */
     protected function deeplTranslate($locale_from, $locale_to)
     {
         if (!$authKey = Environment::getEnv('DEEPL_API_KEY')) {
-            throw new \Exception('env DEEPL_API_KEY not set');
+            throw new Exception('env DEEPL_API_KEY not set');
         }
 
-        $translator = new \DeepL\Translator($authKey);
+        $translator = new Translator($authKey);
 
         // Source language format is 'de', 'en', etc.
         $locale_from = explode('_', $locale_from)[0];
@@ -172,20 +178,20 @@ class DataObjectTranslator implements PermissionProvider
         }
 
         // Translate HTML fields — html tag handling preserves <br>, &nbsp;, and all HTML constructs
-        if (!empty($htmlTexts)) {
-            $htmlResults = $translator->translateText($htmlTexts, $locale_from, $locale_to, [
+        foreach ($this->chunkByRequestSize($htmlTexts) as $offset => $chunk) {
+            $htmlResults = $translator->translateText($chunk, $locale_from, $locale_to, [
                 TranslateTextOptions::TAG_HANDLING => 'html',
                 TranslateTextOptions::PRESERVE_FORMATTING => true,
             ]);
             foreach ($htmlResults as $i => $result) {
-                $source = $this->translation_texts[$htmlKeys[$i]];
+                $source = $this->translation_texts[$htmlKeys[$offset + $i]];
                 $this->translation_results[$source['class']][$source['id']][$source['field']] = $result->text;
             }
         }
 
         // Translate plain text fields — xml tag handling with <t id="md5"> wrappers
-        if (!empty($textTexts)) {
-            $textResults = $translator->translateText($textTexts, $locale_from, $locale_to, [
+        foreach ($this->chunkByRequestSize($textTexts) as $offset => $chunk) {
+            $textResults = $translator->translateText($chunk, $locale_from, $locale_to, [
                 TranslateTextOptions::TAG_HANDLING => 'xml',
                 TranslateTextOptions::PRESERVE_FORMATTING => true,
             ]);
@@ -194,7 +200,7 @@ class DataObjectTranslator implements PermissionProvider
 
                 if (!preg_match($pattern, $result->text, $matches)) {
                     // Fallback: match by array position if regex fails
-                    $source = $this->translation_texts[$textKeys[$i]];
+                    $source = $this->translation_texts[$textKeys[$offset + $i]];
                     $this->translation_results[$source['class']][$source['id']][$source['field']] = $result->text;
 
                     continue;
@@ -209,7 +215,41 @@ class DataObjectTranslator implements PermissionProvider
     }
 
     /**
-     * @param \DeepL\TextResult[] $results
+     * Splits texts into batches below DeepL's request size limit (128 KiB), keyed by the offset of their first text.
+     *
+     * @param string[] $texts
+     * @return array<int, string[]>
+     */
+    protected function chunkByRequestSize(array $texts): array
+    {
+        $chunks = [];
+        $current = [];
+        $currentBytes = 0;
+        $offset = 0;
+
+        foreach (array_values($texts) as $index => $text) {
+            $bytes = strlen($text);
+
+            if ($current && ($currentBytes + $bytes > self::MAX_REQUEST_BYTES || count($current) >= self::MAX_TEXTS_PER_REQUEST)) {
+                $chunks[$offset] = $current;
+                $current = [];
+                $currentBytes = 0;
+                $offset = $index;
+            }
+
+            $current[] = $text;
+            $currentBytes += $bytes;
+        }
+
+        if ($current) {
+            $chunks[$offset] = $current;
+        }
+
+        return $chunks;
+    }
+
+    /**
+     * @param TextResult[] $results
      * @param $locale_to
      * @return void
      */
@@ -223,6 +263,11 @@ class DataObjectTranslator implements PermissionProvider
             }
         }
     }
+
+    // below the documented 128 KiB request limit to leave room for parameters
+    protected const MAX_REQUEST_BYTES = 100000;
+
+    protected const MAX_TEXTS_PER_REQUEST = 50;
 
     public const PERMISSION_DEEPL_TRANSLATE = 'DEEPL_TRANSLATE';
 
@@ -247,7 +292,7 @@ class DataObjectTranslator implements PermissionProvider
      * @param $locale_from
      * @param $locale_to
      * @return void
-     * @throws \Exception
+     * @throws Exception
      */
     public static function translateList(DataList $list, $locale_from, $locale_to)
     {
